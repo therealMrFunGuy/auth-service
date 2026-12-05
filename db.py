@@ -4,6 +4,7 @@ import os
 import secrets
 import sqlite3
 import hashlib
+import hmac
 import time
 from datetime import datetime, timezone
 
@@ -71,15 +72,66 @@ def init_db():
     c.close()
 
 
+# ── Password hashing ─────────────────────────────────────────
+#
+# PBKDF2-HMAC-SHA256. Symmetric/hash-based, so not affected by the quantum or
+# newly disclosed public-key weaknesses; the work factor is what matters.
+#
+# Format (current):  pbkdf2_sha256$<iterations>$<salt hex>$<hash hex>
+# Format (legacy):   <salt hex>:<hash hex>   (100,000 iterations)
+#
+# Legacy hashes still verify, and are transparently re-hashed at the current
+# work factor on the next successful login (see authenticate()). No migration
+# and no schema change: the column is TEXT either way.
+PBKDF2_ITERATIONS = 600_000  # OWASP Password Storage Cheat Sheet, PBKDF2-HMAC-SHA256
+_LEGACY_ITERATIONS = 100_000
+_SCHEME = "pbkdf2_sha256"
+
+
+def _pbkdf2(password: str, salt: str, iterations: int) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), iterations)
+
+
 def _hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
-    h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100000)
-    return f"{salt}:{h.hex()}"
+    h = _pbkdf2(password, salt, PBKDF2_ITERATIONS)
+    return f"{_SCHEME}${PBKDF2_ITERATIONS}${salt}${h.hex()}"
+
+
+def _parse_hash(stored: str) -> tuple[int, str, str] | None:
+    """(iterations, salt, hash hex) for either format, or None if unreadable."""
+    if not isinstance(stored, str):
+        return None
+    if stored.startswith(_SCHEME + "$"):
+        parts = stored.split("$")
+        if len(parts) != 4 or not parts[1].isdigit():
+            return None
+        return int(parts[1]), parts[2], parts[3]
+    parts = stored.split(":")
+    if len(parts) != 2:
+        return None
+    return _LEGACY_ITERATIONS, parts[0], parts[1]
+
 
 def _verify_password(password: str, stored: str) -> bool:
-    salt, h = stored.split(":")
-    check = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100000)
-    return check.hex() == h
+    parsed = _parse_hash(stored)
+    if parsed is None:
+        return False
+    iterations, salt, h = parsed
+    check = _pbkdf2(password, salt, iterations).hex()
+    # Constant-time: `==` on the hex strings returned at the first differing byte.
+    return hmac.compare_digest(check, h)
+
+
+def _needs_rehash(stored: str) -> bool:
+    parsed = _parse_hash(stored)
+    return parsed is None or parsed[0] < PBKDF2_ITERATIONS
+
+
+# Hashed once at import. Verifying against it when the email is unknown makes a
+# miss cost the same as a wrong password, so response time does not reveal
+# which emails have accounts.
+_DUMMY_HASH = _hash_password(secrets.token_hex(16))
 
 def _hash_key(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
@@ -105,9 +157,18 @@ def create_user(email: str, password: str, name: str = "") -> dict:
 def authenticate(email: str, password: str) -> dict | None:
     c = _conn()
     row = c.execute("SELECT * FROM users WHERE email = ?", (email.lower().strip(),)).fetchone()
-    c.close()
-    if not row or not _verify_password(password, row["password_hash"]):
+    if not row:
+        c.close()
+        _verify_password(password, _DUMMY_HASH)  # equalise timing; result ignored
         return None
+    if not _verify_password(password, row["password_hash"]):
+        c.close()
+        return None
+    if _needs_rehash(row["password_hash"]):
+        # Upgrade a legacy/weaker hash now that we hold the correct password.
+        c.execute("UPDATE users SET password_hash = ? WHERE id = ?", (_hash_password(password), row["id"]))
+        c.commit()
+    c.close()
     return dict(row)
 
 def get_user(user_id: str) -> dict | None:

@@ -1,0 +1,14 @@
+# 2026-12 PQ/post-AI hardening: keep the SHA-pinned action and the Python
+# dependencies moving. Weekly for pip because this service handles passwords,
+# JWTs and Stripe webhooks.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

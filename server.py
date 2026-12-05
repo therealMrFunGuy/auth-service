@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from pydantic import BaseModel, EmailStr
 from contextlib import asynccontextmanager
+from starlette.concurrency import run_in_threadpool
 
 import db
 import stripe_billing
@@ -23,7 +24,31 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("auth-service")
 
-JWT_SECRET = os.environ.get("JWT_SECRET", "changeme")
+# JWT signing key. HS256 (HMAC-SHA256) is symmetric, so it is not exposed to
+# the quantum / newly disclosed public-key weaknesses, but only while the key is
+# secret. This repository is public, so the old fallback ("changeme") was a key
+# anyone could read: with JWT_SECRET unset, anyone could mint a token for any
+# user id. An unset or known-default value is now replaced by a random
+# per-process key (logged loudly): the service keeps working, sessions just do
+# not survive a restart until JWT_SECRET is set (`openssl rand -hex 32`).
+# A configured, non-default JWT_SECRET is used exactly as before.
+_KNOWN_DEFAULT_JWT_SECRETS = {"", "changeme"}
+
+
+def _load_jwt_secret() -> str:
+    configured = os.environ.get("JWT_SECRET", "")
+    if configured.strip().lower() in _KNOWN_DEFAULT_JWT_SECRETS:
+        logger.critical(
+            "JWT_SECRET is unset or the public default; using a random per-process key. "
+            "Tokens will not survive a restart. Set JWT_SECRET to `openssl rand -hex 32`."
+        )
+        return secrets.token_hex(32)
+    if len(configured) < 32:
+        logger.warning("JWT_SECRET is shorter than 32 characters; use `openssl rand -hex 32`.")
+    return configured
+
+
+JWT_SECRET = _load_jwt_secret()
 JWT_ALGO = "HS256"
 JWT_EXPIRY_HOURS = 72
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
@@ -63,6 +88,30 @@ app = FastAPI(title="RJCTD Labs Auth", version="1.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
+# Baseline response headers. None of these restrict what the dashboard's own
+# scripts can do (no script-src), so nothing that works today stops working.
+# They stop the dashboard being framed (clickjacking on "Revoke"/"Upgrade"),
+# MIME sniffing, and the Referer leaking dashboard URLs.
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for k, v in _SECURITY_HEADERS.items():
+        response.headers.setdefault(k, v)
+    if request.url.path.startswith(("/auth/", "/keys")):
+        # Session tokens and freshly minted API keys must not sit in any cache.
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 # ── JWT Helpers ──────────────────────────────────────────────
 
 def _create_token(user_id: str, email: str) -> str:
@@ -76,7 +125,12 @@ def _create_token(user_id: str, email: str) -> str:
 
 def _decode_token(token: str) -> dict | None:
     try:
-        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+        # Algorithm pinned to HS256 (no "none", no RS/HS confusion), and every
+        # token this service issues carries sub/exp/iat, so refuse any that does not.
+        return jwt.decode(
+            token, JWT_SECRET, algorithms=[JWT_ALGO],
+            options={"require": ["sub", "exp", "iat"]},
+        )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
         return None
 
@@ -120,9 +174,17 @@ _ip_attempts: dict[str, list[float]] = {}  # ip -> [timestamps]
 SIGNUP_LIMIT = 3       # max signups per IP per hour
 LOGIN_FAIL_LIMIT = 10  # max failed logins per IP per hour
 
+_MAX_TRACKED_KEYS = 50_000
+
+
 def _check_ip_rate(ip: str, limit: int) -> bool:
     now = time.time()
     cutoff = now - 3600
+    if len(_ip_attempts) > _MAX_TRACKED_KEYS:
+        # Bound memory (the key is a client-supplied header): drop keys whose
+        # attempts have all aged out of the window. Limits themselves are unchanged.
+        for k in [k for k, ts in _ip_attempts.items() if not ts or ts[-1] <= cutoff]:
+            _ip_attempts.pop(k, None)
     attempts = _ip_attempts.get(ip, [])
     attempts = [t for t in attempts if t > cutoff]
     _ip_attempts[ip] = attempts
@@ -143,7 +205,8 @@ async def signup(req: SignupRequest, request: Request):
     if len(req.password) < 8:
         raise HTTPException(400, "Password must be at least 8 characters")
     try:
-        user = db.create_user(req.email, req.password, req.name)
+        # PBKDF2 is deliberately slow; keep it off the event loop.
+        user = await run_in_threadpool(db.create_user, req.email, req.password, req.name)
     except ValueError as e:
         raise HTTPException(409, str(e))
     token = _create_token(user["id"], user["email"])
@@ -154,7 +217,7 @@ async def signup(req: SignupRequest, request: Request):
 @app.post("/auth/login")
 async def login(req: LoginRequest, request: Request):
     client_ip = request.headers.get("CF-Connecting-IP", request.client.host if request.client else "unknown")
-    user = db.authenticate(req.email, req.password)
+    user = await run_in_threadpool(db.authenticate, req.email, req.password)
     if not user:
         if not _check_ip_rate(f"login:{client_ip}", LOGIN_FAIL_LIMIT):
             raise HTTPException(429, "Too many failed login attempts. Try again later.")
@@ -427,6 +490,9 @@ DASHBOARD_HTML = """\
 
     function headers() { return { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' }; }
 
+    // HTML-escape anything user-supplied before it goes into innerHTML (key labels are free text).
+    function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
     function showAuthTab(mode) {
       authMode = mode;
       document.getElementById('tab-login').classList.toggle('tab-active', mode === 'login');
@@ -520,10 +586,10 @@ DASHBOARD_HTML = """\
           <div>
             <div class="flex items-center gap-2 mb-1">
               <span class="px-2 py-0.5 rounded text-xs font-bold bg-indigo-900 text-indigo-300">${SERVICE_NAMES[k.service] || k.service}</span>
-              <code class="text-sm text-gray-400 font-mono">${k.key_prefix}...</code>
-              ${k.label ? '<span class="text-xs text-gray-500">' + k.label + '</span>' : ''}
+              <code class="text-sm text-gray-400 font-mono">${esc(k.key_prefix)}...</code>
+              ${k.label ? '<span class="text-xs text-gray-500">' + esc(k.label) + '</span>' : ''}
             </div>
-            <div class="text-xs text-gray-500">Created ${k.created_at} ${k.last_used ? '· Last used ' + k.last_used : ''}</div>
+            <div class="text-xs text-gray-500">Created ${esc(k.created_at)} ${k.last_used ? '· Last used ' + esc(k.last_used) : ''}</div>
           </div>
           <button onclick="revokeKey('${k.id}')" class="text-xs text-red-500 hover:text-red-400 transition">Revoke</button>
         </div>
@@ -583,7 +649,7 @@ DASHBOARD_HTML = """\
         <div class="bg-gray-900 border border-gray-800 rounded-xl p-4 flex items-center justify-between">
           <div>
             <span class="px-2 py-0.5 rounded text-xs font-bold bg-indigo-900 text-indigo-300">${SERVICE_NAMES[u.service] || u.service}</span>
-            <code class="text-sm text-gray-400 ml-2">${u.key_prefix}...</code>
+            <code class="text-sm text-gray-400 ml-2">${esc(u.key_prefix)}...</code>
           </div>
           <div class="text-right">
             <div class="text-sm font-medium">${u.total || 0} requests</div>
