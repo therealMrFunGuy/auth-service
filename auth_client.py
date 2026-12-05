@@ -15,6 +15,14 @@ import httpx
 from fastapi import HTTPException, Request
 
 AUTH_SERVICE_URL = os.environ.get("AUTH_SERVICE_URL", "http://localhost:8499")
+# ⚠️ By default an unreachable/erroring auth service lets EVERY request through
+# as free-tier "anonymous" — including requests with a made-up key, and including
+# when the auth service answers with a non-JSON error page (502/504). Anyone who
+# can slow or knock over the auth service gets free, unauthenticated, unmetered
+# access to every downstream service. Set AUTH_FAIL_CLOSED=1 to answer 503
+# instead. Kept opt-in only so this change does not alter behaviour on its own;
+# turning it on is the recommended setting.
+AUTH_FAIL_CLOSED = os.environ.get("AUTH_FAIL_CLOSED", "") == "1"
 _client = None
 
 def _get_client():
@@ -31,6 +39,8 @@ async def validate_key(api_key: str) -> dict:
         resp = await client.post("/validate", json={"api_key": api_key})
         return resp.json()
     except Exception:
+        if AUTH_FAIL_CLOSED:
+            raise HTTPException(503, detail="Authentication service unavailable. Try again shortly.")
         # Auth service down — allow request with free tier (graceful degradation)
         return {"valid": True, "tier": "free", "user_id": "anonymous", "degraded": True}
 
